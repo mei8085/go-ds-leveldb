@@ -214,14 +214,19 @@ func (d *Datastore) Close() error {
 type leveldbBatch struct {
 	b          *leveldb.Batch
 	db         *leveldb.DB
+	ctx        context.Context
 	closeLk    *sync.RWMutex
 	syncWrites bool
 }
 
 func (d *Datastore) Batch(ctx context.Context) (ds.Batch, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	return &leveldbBatch{
 		b:          new(leveldb.Batch),
 		db:         d.DB,
+		ctx:        ctx,
 		closeLk:    d.closeLk,
 		syncWrites: d.syncWrites,
 	}, nil
@@ -232,9 +237,54 @@ func (b *leveldbBatch) Put(ctx context.Context, key ds.Key, value []byte) error 
 	return nil
 }
 
+// commitCtxErr returns the cancellation error of any context that can
+// cancel the batch before publication: the context handed to Batch and
+// the context handed to Commit.
+func (b *leveldbBatch) commitCtxErr(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if b.ctx != nil {
+		if err := b.ctx.Err(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (b *leveldbBatch) Commit(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	// Cancellation gate for the commit/publish linearization point.
+	//
+	// A batch whose context is already done before it enters the
+	// durable write path is rejected here and never reaches the
+	// LevelDB journal, so its contents cannot survive a reopen.
+	//
+	// The context is only consulted up to this gate. The write below
+	// is issued synchronously and runs to completion: once durable
+	// publication has started its result (nil on success) is
+	// authoritative and a cancellation observed afterwards must not
+	// be reported as a cancellation. In particular this Commit never
+	// races the write against ctx.Done and never spawns a detached
+	// write, so a returning commit leaves no waiter or in-flight
+	// writer that could block other batches.
+	if err := b.commitCtxErr(ctx); err != nil {
+		return err
+	}
+
 	b.closeLk.RLock()
 	defer b.closeLk.RUnlock()
+
+	// Re-check after acquiring the close lock: the context may have
+	// been cancelled while waiting for the lock (for example while
+	// Datastore.Close was in progress).
+	if err := b.commitCtxErr(ctx); err != nil {
+		return err
+	}
+
 	return b.db.Write(b.b, &opt.WriteOptions{Sync: b.syncWrites})
 }
 
@@ -250,8 +300,22 @@ type transaction struct {
 }
 
 func (t *transaction) Commit(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// Reject a transaction that was cancelled before it enters the
+	// durable commit path. As with leveldbBatch.Commit, the context
+	// is not raced against the underlying commit: a commit that has
+	// already completed persists and is reported as such.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	t.closeLk.RLock()
 	defer t.closeLk.RUnlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return t.tx.Commit()
 }
 
