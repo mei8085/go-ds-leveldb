@@ -77,6 +77,31 @@ type levelDbOps interface {
 	NewIterator(slice *util.Range, ro *opt.ReadOptions) iterator.Iterator
 }
 
+// ErrReadOnlyTransaction is returned when a mutating operation is attempted
+// through a read-only transaction. A read-only transaction is served from a
+// leveldb snapshot fixed at the time the transaction was created, so it can
+// neither observe nor perform writes.
+var ErrReadOnlyTransaction = errors.New("leveldb datastore: write through a read-only transaction")
+
+// snapshotOps adapts a *leveldb.Snapshot to the levelDbOps interface. Reads
+// (Get/Has/NewIterator) are served from the frozen snapshot, while Put and
+// Delete are rejected. Unlike a *leveldb.Transaction, opening a snapshot does
+// not acquire the database write lock, so any number of read-only
+// transactions can coexist with each other and with normal writers.
+type snapshotOps struct {
+	*leveldb.Snapshot
+}
+
+var _ levelDbOps = (*snapshotOps)(nil)
+
+func (s *snapshotOps) Put(key, value []byte, wo *opt.WriteOptions) error {
+	return ErrReadOnlyTransaction
+}
+
+func (s *snapshotOps) Delete(key []byte, wo *opt.WriteOptions) error {
+	return ErrReadOnlyTransaction
+}
+
 // Datastore operations using either the DB or a transaction as the backend.
 type accessor struct {
 	ldb        levelDbOps
@@ -244,30 +269,70 @@ func (b *leveldbBatch) Delete(ctx context.Context, key ds.Key) error {
 }
 
 // A leveldb transaction embedding the accessor backed by the transaction.
+//
+// Read-write transactions back the accessor with a *leveldb.Transaction
+// (tx). Read-only transactions back it with a *leveldb.Snapshot
+// (snapshot): the snapshot pins the LSM sequence/version as of
+// NewTransaction, so later writer commits and background compactions cannot
+// change the view. The snapshot does not hold the database write lock, which
+// lets multiple read-only transactions and normal writers run concurrently.
 type transaction struct {
 	*accessor
-	tx *leveldb.Transaction
+	tx       *leveldb.Transaction
+	snapshot *leveldb.Snapshot
 }
 
 func (t *transaction) Commit(ctx context.Context) error {
 	t.closeLk.RLock()
 	defer t.closeLk.RUnlock()
+	if t.snapshot != nil {
+		// A read-only transaction has no changes to commit. Ending it
+		// releases the snapshot, dropping the reference that pins the
+		// LSM version (and the obsolete files/sequences it protects).
+		t.snapshot.Release()
+		return nil
+	}
 	return t.tx.Commit()
 }
 
 func (t *transaction) Discard(ctx context.Context) {
 	t.closeLk.RLock()
 	defer t.closeLk.RUnlock()
+	if t.snapshot != nil {
+		// Release the snapshot so it no longer blocks version reclamation.
+		// Snapshot.Release is idempotent, so a deferred Discard after a
+		// successful Commit is safe.
+		t.snapshot.Release()
+		return
+	}
 	t.tx.Discard()
 }
 
 func (d *Datastore) NewTransaction(ctx context.Context, readOnly bool) (ds.Txn, error) {
 	d.closeLk.RLock()
 	defer d.closeLk.RUnlock()
+
+	if readOnly {
+		// A snapshot gives the transaction a consistent, immutable view of
+		// the LSM state at creation time. It only takes the snapshot list
+		// lock briefly and never acquires the write lock held by
+		// OpenTransaction, so it cannot block writers or other transactions.
+		snapshot, err := d.DB.GetSnapshot()
+		if err != nil {
+			return nil, err
+		}
+		roAccessor := &accessor{
+			ldb:        &snapshotOps{Snapshot: snapshot},
+			syncWrites: false,
+			closeLk:    d.closeLk,
+		}
+		return &transaction{accessor: roAccessor, snapshot: snapshot}, nil
+	}
+
 	tx, err := d.DB.OpenTransaction()
 	if err != nil {
 		return nil, err
 	}
 	accessor := &accessor{ldb: tx, syncWrites: false, closeLk: d.closeLk}
-	return &transaction{accessor, tx}, nil
+	return &transaction{accessor: accessor, tx: tx}, nil
 }
